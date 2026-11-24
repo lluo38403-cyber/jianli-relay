@@ -61,6 +61,7 @@ DEFAULTS = {
     "api_key": "",
     "ai_enabled": True,
     "app_token": DEFAULT_APP_TOKEN,
+    "legacy_app_token": "",  # 过渡旧钥匙：轮换期间与 app_token 都认；空表示没有旧钥匙
     "release_token": "",  # 发布钥匙：空表示未设置；由服务器端生成，只存 config.json
     "master_card": "",  # 万能卡：空表示未设置；由管理员在管理页设定，只存 config.json
     "allowed_models": ["glm-4.7-flash", "glm-4-flash-250414"],
@@ -187,6 +188,7 @@ def write_release_info(rdir, info):
 # HMAC 密钥复用 app_token；请求签名 = HMAC-SHA256 hex，签 machine_id + "|" + timestamp；
 # 响应签名 = HMAC-SHA256 hex，签 machine_id + "|" + expire_at + "|" +
 # remaining_seconds + "|" + server_time。时间戳与服务端相差超 300 秒拒收（防重放）。
+# 过渡期：legacy_app_token 非空时也认旧钥匙（先主后旧），响应用实际验过的那把签。
 # 规范见 AUTH_API.md。
 
 AUTH_LOCK = threading.Lock()  # 机器/卡密读写串行化
@@ -276,6 +278,21 @@ def _auth_sign_request(key, machine_id, timestamp):
 
 def _auth_sign_response(key, machine_id, expire_at, remaining, server_time):
     return _auth_hmac(key, "%s|%d|%d|%d" % (machine_id, expire_at, remaining, server_time))
+
+
+def _match_app_token(cfg, token):
+    """比对 X-App-Token：返回 "primary"/"legacy"，都不匹配返回 None。
+
+    空值永远不匹配；legacy_app_token 为空时只认主钥匙。"""
+    if not token:
+        return None
+    primary = cfg.get("app_token") or ""
+    if primary and hmac.compare_digest(token, primary):
+        return "primary"
+    legacy = cfg.get("legacy_app_token") or ""
+    if legacy and hmac.compare_digest(token, legacy):
+        return "legacy"
+    return None
 
 
 def _gen_card_code(card_type):
@@ -1533,12 +1550,16 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- 自动更新：版本与下载 ----
     def _check_app_token(self):
-        """和 /api/ai/chat 同样的鉴权：X-App-Token 对不上返回 401。"""
+        """和 /api/ai/chat 同样的鉴权：X-App-Token 对不上返回 401。
+
+        过渡期主钥匙与旧钥匙都认（见 _match_app_token）。"""
         cfg = config_snapshot()
         token = self.headers.get("X-App-Token")
-        if not token or not hmac.compare_digest(token, cfg.get("app_token") or ""):
+        kind = _match_app_token(cfg, token)
+        if kind is None:
             self.send_json(401, {"error": "unauthorized"})
             return None
+        log("app_token kind=%s scope=release" % kind)
         return cfg
 
     def handle_version(self):
@@ -1578,18 +1599,24 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- 鉴权：机器码绑定 + 纯时间制卡密 ----
     def _auth_app_token(self):
-        """鉴权接口共用：X-App-Token 不对返回 401（与 /api/ai/chat 同方式）。"""
+        """鉴权接口共用：X-App-Token 不对返回 401（与 /api/ai/chat 同方式）。
+
+        过渡期主钥匙与旧钥匙都认（见 _match_app_token）。"""
         cfg = config_snapshot()
         token = self.headers.get("X-App-Token")
-        if not token or not hmac.compare_digest(token, cfg.get("app_token") or ""):
+        kind = _match_app_token(cfg, token)
+        if kind is None:
             self.send_json(401, {"error": "unauthorized"})
             return None
+        log("app_token kind=%s scope=auth" % kind)
         return cfg
 
     def _auth_check_request(self, cfg, body, sig_err_status):
         """校验鉴权请求的 machine_id / timestamp / signature。
 
-        通过返回 (machine_id, timestamp)，失败已回错误并返回 None。
+        通过返回 (machine_id, timestamp, sig_kind)，失败已回错误并返回 None。
+        sig_kind 是验过签名的钥匙种类（"primary"/"legacy"），调用方给响应
+        签名时必须用同一把钥匙，否则客户端验签失败。
         machine_id 格式错一律 400；签名错 / 时间戳过期按调用方给的
         sig_err_status 回（info 用 401，activate 用 400，约定见 AUTH_API.md）。"""
         machine_id = body.get("machine_id")
@@ -1605,15 +1632,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(sig_err_status, {"error": "stale_timestamp"})
             return None
         sig = body.get("signature")
-        expected = _auth_sign_request(cfg.get("app_token") or "", machine_id, ts)
-        if not isinstance(sig, str) or not hmac.compare_digest(sig, expected):
+        expected = None
+        sig_kind = "primary"
+        for key, k in ((cfg.get("app_token") or "", "primary"),
+                       (cfg.get("legacy_app_token") or "", "legacy")):
+            if not key:
+                continue
+            exp = _auth_sign_request(key, machine_id, ts)
+            if isinstance(sig, str) and hmac.compare_digest(sig, exp):
+                expected, sig_kind = exp, k
+                break
+        if expected is None:
             self.send_json(sig_err_status, {"error": "bad_signature"})
             return None
         hdr_sig = self.headers.get("X-Auth-Sign")
         if hdr_sig is not None and not hmac.compare_digest(hdr_sig, expected):
             self.send_json(sig_err_status, {"error": "bad_signature"})
             return None
-        return machine_id, ts
+        log("app_token kind=%s scope=auth_sign" % sig_kind)
+        return machine_id, ts, sig_kind
 
     def handle_auth_info(self):
         cfg = self._auth_app_token()
@@ -1625,7 +1662,7 @@ class Handler(BaseHTTPRequestHandler):
         checked = self._auth_check_request(cfg, body, 401)
         if checked is None:
             return
-        machine_id, _ts = checked
+        machine_id, _ts, sig_kind = checked
         now = int(time.time())
         with AUTH_LOCK:
             machines = _load_auth_store("auth_machines.json")
@@ -1645,7 +1682,9 @@ class Handler(BaseHTTPRequestHandler):
             status = "trial"
         else:
             status = "active"
-        sig = _auth_sign_response(cfg.get("app_token") or "", machine_id,
+        sign_key = cfg.get("app_token") if sig_kind == "primary" \
+            else cfg.get("legacy_app_token")
+        sig = _auth_sign_response(sign_key or "", machine_id,
                                   expire_at, remaining, now)
         self.send_json(200, {
             "machine_id": machine_id,
@@ -1666,7 +1705,7 @@ class Handler(BaseHTTPRequestHandler):
         checked = self._auth_check_request(cfg, body, 400)
         if checked is None:
             return
-        machine_id, _ts = checked
+        machine_id, _ts, _sig_kind = checked
         code = body.get("card_code")
         now = int(time.time())
         # 万能卡优先：命中则直接加 10 年，可叠加、可重复用、不限机器；
@@ -1981,8 +2020,10 @@ class Handler(BaseHTTPRequestHandler):
     def handle_chat(self):
         cfg = config_snapshot()
         token = self.headers.get("X-App-Token")
-        if not token or not hmac.compare_digest(token, cfg.get("app_token") or ""):
+        kind = _match_app_token(cfg, token)
+        if kind is None:
             return self.send_json(401, {"error": "unauthorized"})
+        log("app_token kind=%s scope=chat" % kind)
         body = self.read_json_body()
         if body is None:
             return self.send_json(400, {"error": "invalid_json"})
