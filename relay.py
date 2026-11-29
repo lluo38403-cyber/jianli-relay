@@ -59,6 +59,10 @@ DEFAULTS = {
     "model": "glm-4.7-flash",
     "base_url": "https://open.bigmodel.cn/api/paas/v4",
     "api_key": "",
+    "fallback_provider": "",  # 备用服务商：主路 429/5xx/超时/空响应时自动切过去；四项配齐才启用
+    "fallback_base_url": "",
+    "fallback_model": "",
+    "fallback_api_key": "",
     "ai_enabled": True,
     "app_token": DEFAULT_APP_TOKEN,
     "legacy_app_token": "",  # 过渡旧钥匙：轮换期间与 app_token 都认；空表示没有旧钥匙
@@ -119,6 +123,53 @@ class Config:
 def config_snapshot():
     with CONFIG.lock:
         return dict(CONFIG.data)
+
+
+TRANSIENT_UPSTREAM_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
+def _fallback_upstream(cfg):
+    """备用上游四元组 (provider, base_url, model, api_key)，未配齐返回 None。
+
+    base_url / api_key / model 三项缺一不可；provider 只是标记名，
+    空着就叫 fallback。
+    """
+    base_url = (cfg.get("fallback_base_url") or "").strip()
+    api_key = cfg.get("fallback_api_key") or ""
+    model = (cfg.get("fallback_model") or "").strip()
+    provider = (cfg.get("fallback_provider") or "").strip()
+    if not base_url or not api_key or not model:
+        return None
+    return (provider or "fallback", base_url, model, api_key)
+
+
+def _usable_text(payload):
+    """从 OpenAI 兼容的返回里取正文；没有可用正文返回 None。
+
+    content 可能是字符串，也可能是 [{type, text}] 列表；两种都认。
+    """
+    if not isinstance(payload, dict):
+        return None
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        message = choices[0].get("message")
+        if isinstance(message, dict):
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                return content
+            if isinstance(content, list):
+                text = "".join(
+                    part.get("text", "") for part in content
+                    if isinstance(part, dict) and isinstance(part.get("text"), str))
+                if text.strip():
+                    return text
+        text = choices[0].get("text")
+        if isinstance(text, str) and text.strip():
+            return text
+    text = payload.get("output_text")
+    if isinstance(text, str) and text.strip():
+        return text
+    return None
 
 
 # ---------------- 发布（自动更新） ----------------
@@ -788,6 +839,16 @@ body.has-selection .fab-wrap{bottom:86px}
 <p class="hint">白名单，精确匹配。「模型」栏当前填的值必须一字不差地列在这里，否则 exe 的请求会被拒（model_not_allowed）。</p>
 <label>每 IP 每天限额（次）</label>
 <input id="daily_limit" type="text">
+<h3>备用服务商（主路报错时自动切过去，留空表示不启用）</h3>
+<label>备用服务商 provider</label>
+<input id="fallback_provider" type="text">
+<label>备用模型 model</label>
+<input id="fallback_model" type="text">
+<label>备用 Base URL</label>
+<input id="fallback_base_url" type="text">
+<label>备用服务商 Key（留空表示沿用）</label>
+<input id="fallback_api_key" type="password" placeholder="留空表示沿用" autocomplete="off">
+<p id="fallbackApiKeyMasked" class="hint"></p>
 <label>改管理员密码（留空表示不改，≥6 位）</label>
 <input id="new_password" type="password" placeholder="留空表示不改" autocomplete="new-password">
 <div class="btn-row">
@@ -917,6 +978,10 @@ async function load(){
   document.getElementById('ai_enabled').checked=!!d.ai_enabled;
   document.getElementById('allowed_models').value=(d.allowed_models||[]).join(', ');
   document.getElementById('daily_limit').value=d.daily_limit_per_ip||'';
+  document.getElementById('fallback_provider').value=d.fallback_provider||'';
+  document.getElementById('fallback_model').value=d.fallback_model||'';
+  document.getElementById('fallback_base_url').value=d.fallback_base_url||'';
+  document.getElementById('fallbackApiKeyMasked').textContent='当前备用 Key：'+(d.fallback_api_key_masked||'（未填）');
   syncPreset();
   var s=await api('/api/admin/stats');
   if(s.ok){document.getElementById('stats').textContent='今天（'+s.data.date+'）调用 '+s.data.total_calls+' 次；分 IP：'+JSON.stringify(s.data.by_ip||{});}
@@ -991,6 +1056,10 @@ async function save(){
     base_url:document.getElementById('base_url').value.trim(),
     api_key:document.getElementById('api_key').value,
     ai_enabled:document.getElementById('ai_enabled').checked,
+    fallback_provider:document.getElementById('fallback_provider').value.trim(),
+    fallback_model:document.getElementById('fallback_model').value.trim(),
+    fallback_base_url:document.getElementById('fallback_base_url').value.trim(),
+    fallback_api_key:document.getElementById('fallback_api_key').value,
     allowed_models:document.getElementById('allowed_models').value.split(',').map(function(x){return x.trim();}).filter(Boolean)
   };
   var dl=parseInt(document.getElementById('daily_limit').value,10);
@@ -1541,12 +1610,17 @@ class Handler(BaseHTTPRequestHandler):
     # ---- /api/ai ----
     def handle_health(self):
         cfg = config_snapshot()
-        self.send_json(200, {
+        health = {
             "ok": True,
             "provider": cfg["provider"],
             "model": cfg["model"],
             "ai_enabled": cfg["ai_enabled"],
-        })
+        }
+        fallback = _fallback_upstream(cfg)
+        if fallback is not None:
+            health["fallback_provider"] = fallback[0]
+            health["fallback_model"] = fallback[2]
+        self.send_json(200, health)
 
     # ---- 自动更新：版本与下载 ----
     def _check_app_token(self):
@@ -2049,30 +2123,42 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             UPSTREAM_LOCK.release()
 
-    def call_upstream(self, cfg, model, messages, body):
-        if not cfg.get("api_key"):
-            log("upstream skipped: api_key not configured")
-            return self.send_json(502, {"error": "upstream_failed"})
-        payload = {"model": model, "messages": messages}
-        if "temperature" in body:
-            payload["temperature"] = body["temperature"]
-        if "max_tokens" in body:
-            payload["max_tokens"] = body["max_tokens"]
-        url = cfg["base_url"].rstrip("/") + "/chat/completions"
+    def _post_upstream(self, base_url, api_key, payload, timeout):
+        """向一个上游 POST /chat/completions。
+
+        返回 (status, raw_bytes)；网络错误/超时返回 None。
+        HTTPError 也返回 (status, body)，由调用方按状态决定是否走备用。
+        """
+        url = base_url.rstrip("/") + "/chat/completions"
         req = urllib.request.Request(
             url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), method="POST")
         req.add_header("Content-Type", "application/json")
-        req.add_header("Authorization", "Bearer " + cfg["api_key"])
+        req.add_header("Authorization", "Bearer " + api_key)
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                raw = resp.read()
-                status = resp.status
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read()
         except urllib.error.HTTPError as e:
-            log("upstream HTTP %s" % e.code)
-            return self.send_json(502, {"error": "upstream_failed"})
+            try:
+                body = e.read()
+            except Exception:
+                body = b""
+            return e.code, body
         except Exception as e:
             log("upstream error: %s" % type(e).__name__)
-            return self.send_json(502, {"error": "upstream_failed"})
+            return None
+
+    def _send_upstream_response(self, status, raw, provider):
+        """把上游返回发给客户端，只补一个顶层 provider 标记（写明是谁回的）。
+
+        非 JSON 的返回原样透传，不补标记。
+        """
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception:
+            payload = None
+        if isinstance(payload, dict):
+            payload["provider"] = provider
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -2081,6 +2167,57 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def call_upstream(self, cfg, model, messages, body):
+        """先调主路；主路报 429/5xx、连不上、超时或回了空响应时自动走备用。
+
+        只在瞬时故障时切备用：400/401 这类配置型错误不切，照旧报 502，
+        免得把配错的 Key 藏起来。没配备用时行为与原来完全一致。
+        备用超时放得比主路长，但两路加起来仍在 exe 默认 180 秒内。
+        """
+        payload = {"model": model, "messages": messages}
+        if "temperature" in body:
+            payload["temperature"] = body["temperature"]
+        if "max_tokens" in body:
+            payload["max_tokens"] = body["max_tokens"]
+        fallback = _fallback_upstream(cfg)
+        attempts = []
+        if cfg.get("api_key"):
+            attempts.append((cfg["provider"], cfg["base_url"], cfg["api_key"],
+                             model, 60 if fallback else 120))
+        if fallback is not None:
+            attempts.append((fallback[0], fallback[1], fallback[3],
+                             fallback[2], 110))
+        if not attempts:
+            log("upstream skipped: api_key not configured")
+            return self.send_json(502, {"error": "upstream_failed"})
+        for index, (provider, base_url, api_key, use_model, timeout) in enumerate(attempts):
+            is_fallback = index > 0
+            if is_fallback:
+                log("upstream fallback to %s" % provider)
+            result = self._post_upstream(
+                base_url, api_key, dict(payload, model=use_model), timeout)
+            if result is None:
+                log("upstream %s unreachable" % provider)
+                continue
+            status, raw = result
+            if status != 200:
+                log("upstream HTTP %s" % status)
+                if (status in TRANSIENT_UPSTREAM_STATUSES
+                        and not is_fallback and fallback is not None):
+                    continue
+                return self.send_json(502, {"error": "upstream_failed"})
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except Exception:
+                parsed = None
+            if _usable_text(parsed) is not None:
+                return self._send_upstream_response(200, raw, provider)
+            log("upstream %s empty response" % provider)
+            if not is_fallback and fallback is not None:
+                continue
+            return self._send_upstream_response(200, raw, provider)
+        return self.send_json(502, {"error": "upstream_failed"})
 
     # ---- /admin 页面 ----
     def handle_logo(self):
@@ -2197,6 +2334,10 @@ class Handler(BaseHTTPRequestHandler):
             "model": cfg["model"],
             "base_url": cfg["base_url"],
             "api_key_masked": mask_secret(cfg["api_key"]),
+            "fallback_provider": cfg.get("fallback_provider") or "",
+            "fallback_base_url": cfg.get("fallback_base_url") or "",
+            "fallback_model": cfg.get("fallback_model") or "",
+            "fallback_api_key_masked": mask_secret(cfg.get("fallback_api_key") or ""),
             "ai_enabled": cfg["ai_enabled"],
             "app_token_masked": mask_secret(cfg["app_token"]),
             "release_token_set": bool(cfg.get("release_token")),
@@ -2247,6 +2388,17 @@ class Handler(BaseHTTPRequestHandler):
                 cfg["daily_limit_per_ip"] = body["daily_limit_per_ip"]
             if "api_key" in body and isinstance(body["api_key"], str) and body["api_key"]:
                 cfg["api_key"] = body["api_key"]
+            # 备用服务商：Key 留空表示沿用（与主路 api_key 同规则，免得保存时误删）；
+            # provider / base_url / model 留空表示清掉其中一项，配不齐就等于不启用。
+            if "fallback_provider" in body and isinstance(body["fallback_provider"], str):
+                cfg["fallback_provider"] = body["fallback_provider"]
+            if "fallback_base_url" in body and isinstance(body["fallback_base_url"], str):
+                cfg["fallback_base_url"] = body["fallback_base_url"].rstrip("/")
+            if "fallback_model" in body and isinstance(body["fallback_model"], str):
+                cfg["fallback_model"] = body["fallback_model"]
+            if ("fallback_api_key" in body and isinstance(body["fallback_api_key"], str)
+                    and body["fallback_api_key"]):
+                cfg["fallback_api_key"] = body["fallback_api_key"]
             cfg["allowed_models"] = new_allowed
             cfg["model"] = new_model
             if new_pw_hash:

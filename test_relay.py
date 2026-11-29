@@ -77,12 +77,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RELAY_PY = os.path.join(HERE, "relay.py")
 
 STUB_PORT = 18099
+FALLBACK_PORT = 18097
 RELAY_PORT = 18098
 APP_TOKEN = "test-app-token-abcdef"
 API_KEY = "sk-test-secret-key"
 ADMIN_PW = "admin123"
 
-STUB_STATE = {"last": None}
+STUB_STATE = {"last": None, "fail_status": None, "fallback_last": None}
 HOLD = {"stub": None, "relay": None, "tmpdirs": []}
 STATE = {"app_token": APP_TOKEN, "cookie": None}
 RESULTS = []
@@ -108,6 +109,16 @@ class StubHandler(BaseHTTPRequestHandler):
             "auth": self.headers.get("Authorization"),
             "body": body,
         }
+        fail = STUB_STATE.get("fail_status")
+        if fail:
+            data = json.dumps(
+                {"error": {"message": "stub fail %s" % fail}}).encode("utf-8")
+            self.send_response(fail)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         resp = {
             "id": "chatcmpl-stub",
             "object": "chat.completion",
@@ -164,6 +175,49 @@ def start_stub():
 def stop_stub(srv):
     srv.shutdown()
     srv.server_close()
+
+
+# ---------------- 备用桩上游（与主路桩不同文本，便于区分是谁回的） ----------------
+
+class FallbackStubHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except Exception:
+            body = {}
+        STUB_STATE["fallback_last"] = {
+            "path": self.path,
+            "auth": self.headers.get("Authorization"),
+            "body": body,
+        }
+        resp = {
+            "id": "chatcmpl-fallback",
+            "object": "chat.completion",
+            "choices": [{"index": 0,
+                         "message": {"role": "assistant", "content": "备用回复：你好"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+        }
+        data = json.dumps(resp).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def start_fallback_stub():
+    srv = ThreadingHTTPServer(("127.0.0.1", FALLBACK_PORT), FallbackStubHandler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
 
 
 # ---------------- relay 子进程 ----------------
@@ -1132,6 +1186,66 @@ def test_upstream_down_502():
         time.sleep(0.2)
 
 
+def test_fallback_switch():
+    # 主路 503、没配备用时照旧 502
+    STUB_STATE["fail_status"] = 503
+    STUB_STATE["fallback_last"] = None
+    try:
+        status, data, raw, _ = chat(token=STATE["app_token"])
+        assert status == 502, "没配备用、主路 503 时期望 502，得到 %s：%s" % (status, raw)
+        assert data == {"error": "upstream_failed"}, "错误体不对：%s" % raw
+        # 配好备用：health 应报出备用，管理端不漏 Key
+        status, _, raw, _ = http_req(
+            "POST", "/api/admin/config",
+            body={"fallback_provider": "zhipu-fallback",
+                  "fallback_base_url": "http://127.0.0.1:%d" % FALLBACK_PORT,
+                  "fallback_model": "fallback-model",
+                  "fallback_api_key": "sk-fallback-key"},
+            headers=auth_headers())
+        assert status == 200, "配备用期望 200，得到 %s：%s" % (status, raw)
+        assert "sk-fallback-key" not in raw, "配备用泄露了 Key"
+        status, data, raw, _ = http_get("/api/ai/health")
+        assert data.get("fallback_provider") == "zhipu-fallback", "health 应报备用：%s" % raw
+        assert data.get("fallback_model") == "fallback-model", "health 应报备用模型：%s" % raw
+        # 主路 503 → 备用接手，返回备用文本并标明提供方
+        fb_srv = start_fallback_stub()
+        try:
+            STUB_STATE["fallback_last"] = None
+            status, data, raw, _ = chat(token=STATE["app_token"])
+            assert status == 200, "主路 503、有备用时期望 200，得到 %s：%s" % (status, raw)
+            assert data["choices"][0]["message"]["content"] == "备用回复：你好", "备用文本不对：%s" % raw
+            assert data.get("provider") == "zhipu-fallback", "应标明备用提供方：%s" % raw
+            last = STUB_STATE["fallback_last"]
+            assert last is not None, "备用上游没收到请求"
+            assert last["body"]["model"] == "fallback-model", "备用模型不对：%s" % last["body"]
+            assert last["auth"] == "Bearer sk-fallback-key", "备用鉴权头不对"
+            # 主路 401 不切备用（配置型错误，不藏起来）
+            STUB_STATE["fail_status"] = 401
+            STUB_STATE["fallback_last"] = None
+            status, data, raw, _ = chat(token=STATE["app_token"])
+            assert status == 502, "主路 401 时期望 502，得到 %s：%s" % (status, raw)
+            assert STUB_STATE["fallback_last"] is None, "401 不应调备用"
+            # 主路正常时走主路，不调备用
+            STUB_STATE["fail_status"] = None
+            STUB_STATE["fallback_last"] = None
+            status, data, raw, _ = chat(token=STATE["app_token"])
+            assert status == 200, "主路正常时期望 200，得到 %s：%s" % (status, raw)
+            assert data["choices"][0]["message"]["content"] == "桩回复：你好", "主路文本不对：%s" % raw
+            assert data.get("provider") == "zhipu", "主路应标明主提供方：%s" % raw
+            assert STUB_STATE["fallback_last"] is None, "主路正常时不应调备用"
+        finally:
+            stop_stub(fb_srv)
+    finally:
+        STUB_STATE["fail_status"] = None
+        # 清掉备用（Key 留空表示沿用；三项配不齐就等于不启用）
+        http_req("POST", "/api/admin/config",
+                 body={"fallback_provider": "", "fallback_base_url": "",
+                       "fallback_model": ""},
+                 headers=auth_headers())
+        status, data, raw, _ = http_get("/api/ai/health")
+        assert "fallback_provider" not in data, "清掉备用后 health 不应再报：%s" % raw
+
+
 def test_ai_disabled_503():
     status, _, raw, _ = http_req(
         "POST", "/api/admin/config", body={"ai_enabled": False},
@@ -1429,6 +1543,7 @@ TESTS = [
     ("草稿 Key 优先拉模型", test_models_draft_priority),
     ("上游 401 时拉模型 401", test_models_upstream_401),
     ("上游挂了 → 502", test_upstream_down_502),
+    ("主路报错自动切备用", test_fallback_switch),
     ("ai_enabled=false 时 chat 503", test_ai_disabled_503),
     ("daily_limit=2 时第 3 次 429", test_daily_limit_429),
     ("无 Key 拉模型 400", test_models_no_key),
@@ -1480,7 +1595,8 @@ def check(name, fn):
 
 
 def main():
-    if not ensure_port_free(STUB_PORT) or not ensure_port_free(RELAY_PORT):
+    if not ensure_port_free(STUB_PORT) or not ensure_port_free(RELAY_PORT) \
+            or not ensure_port_free(FALLBACK_PORT):
         return 2
     tmpdir = tempfile.mkdtemp(prefix="relay-test-")
     HOLD["tmpdirs"].append(tmpdir)
