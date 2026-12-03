@@ -54,6 +54,9 @@
   32. 管理页与登录页内嵌 JS 能过 node --check（防 '\n' 被 Python 吃掉）
   33. 生产切换形态：主路 gpt2api（base_url 带 /v1、model auto）+ 备用 gemini；
       主路走 /v1/chat/completions、model 照传 auto，主路 429 切备用 gemini
+  34. 备用链：主路 gpt2api + 备用一 gemini + 备用二智谱；主路 429 切 gemini，
+      两路都 429 切智谱，三路全挂报 502，400/401 不切，provider 标明实际出答案的那家；
+      只配二级备用时也能直接切过去
 
 全部通过退出 0，否则退出 1，并打印通过数。
 """
@@ -80,12 +83,15 @@ RELAY_PY = os.path.join(HERE, "relay.py")
 
 STUB_PORT = 18099
 FALLBACK_PORT = 18097
+FALLBACK2_PORT = 18096
 RELAY_PORT = 18098
 APP_TOKEN = "test-app-token-abcdef"
 API_KEY = "sk-test-secret-key"
 ADMIN_PW = "admin123"
 
-STUB_STATE = {"last": None, "fail_status": None, "fallback_last": None}
+STUB_STATE = {"last": None, "fail_status": None, "fallback_last": None,
+              "fallback_fail_status": None, "fallback2_last": None,
+              "fallback2_fail_status": None}
 HOLD = {"stub": None, "relay": None, "tmpdirs": []}
 STATE = {"app_token": APP_TOKEN, "cookie": None}
 RESULTS = []
@@ -199,6 +205,16 @@ class FallbackStubHandler(BaseHTTPRequestHandler):
             "auth": self.headers.get("Authorization"),
             "body": body,
         }
+        fail = STUB_STATE.get("fallback_fail_status")
+        if fail:
+            data = json.dumps(
+                {"error": {"message": "fallback fail %s" % fail}}).encode("utf-8")
+            self.send_response(fail)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         resp = {
             "id": "chatcmpl-fallback",
             "object": "chat.completion",
@@ -217,6 +233,59 @@ class FallbackStubHandler(BaseHTTPRequestHandler):
 
 def start_fallback_stub():
     srv = ThreadingHTTPServer(("127.0.0.1", FALLBACK_PORT), FallbackStubHandler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+# ---------------- 二级备用桩上游（与备用一不同文本，便于区分是谁回的） ----------------
+
+class Fallback2StubHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except Exception:
+            body = {}
+        STUB_STATE["fallback2_last"] = {
+            "path": self.path,
+            "auth": self.headers.get("Authorization"),
+            "body": body,
+        }
+        fail = STUB_STATE.get("fallback2_fail_status")
+        if fail:
+            data = json.dumps(
+                {"error": {"message": "fallback2 fail %s" % fail}}).encode("utf-8")
+            self.send_response(fail)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        resp = {
+            "id": "chatcmpl-fallback2",
+            "object": "chat.completion",
+            "choices": [{"index": 0,
+                         "message": {"role": "assistant", "content": "二级备用回复：你好"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+        }
+        data = json.dumps(resp).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def start_fallback2_stub():
+    srv = ThreadingHTTPServer(("127.0.0.1", FALLBACK2_PORT), Fallback2StubHandler)
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
@@ -1316,6 +1385,142 @@ def test_gpt2api_primary_gemini_fallback():
         assert "fallback_provider" not in data, "恢复后 health 不应再报备用：%s" % raw
 
 
+def test_fallback_chain_gpt2api_gemini_zhipu():
+    """备用链：主路 gpt2api + 备用一 gemini + 备用二智谱。
+
+    主路 429 → 备用一 gemini；两路都 429 → 备用二智谱；三路全挂 → 502；
+    主路 400/401 不切备用；只配二级备用时也能直接切过去。
+    跑完恢复 zhipu 主路、无备用状态。"""
+    fb_srv = start_fallback_stub()
+    fb2_srv = start_fallback2_stub()
+    try:
+        status, _, raw, _ = http_req(
+            "POST", "/api/admin/config",
+            body={"provider": "gpt2api",
+                  "base_url": "http://127.0.0.1:%d/v1" % STUB_PORT,
+                  "model": "auto",
+                  "allowed_models": ["auto"],
+                  "api_key": "sk-gpt2api-key",
+                  "fallback_provider": "gemini",
+                  "fallback_base_url": "http://127.0.0.1:%d" % FALLBACK_PORT,
+                  "fallback_model": "gemini-4-hydrogen",
+                  "fallback_api_key": "sk-gemini-key",
+                  "fallback2_provider": "zhipu",
+                  "fallback2_base_url": "http://127.0.0.1:%d" % FALLBACK2_PORT,
+                  "fallback2_model": "glm-5.3-flash",
+                  "fallback2_api_key": "sk-zhipu-key"},
+            headers=auth_headers())
+        assert status == 200, "配三链期望 200，得到 %s：%s" % (status, raw)
+        assert "sk-gpt2api-key" not in raw and "sk-gemini-key" not in raw \
+            and "sk-zhipu-key" not in raw, "配三链泄露了 Key"
+        status, data, raw, _ = http_get("/api/ai/health")
+        assert data.get("provider") == "gpt2api", "health 主提供方应为 gpt2api：%s" % raw
+        assert data.get("fallback_provider") == "gemini", "health 备用一应为 gemini：%s" % raw
+        assert data.get("fallback_model") == "gemini-4-hydrogen", "health 备用一模型不对：%s" % raw
+        assert data.get("fallback2_provider") == "zhipu", "health 备用二应为 zhipu：%s" % raw
+        assert data.get("fallback2_model") == "glm-5.3-flash", "health 备用二模型不对：%s" % raw
+        # 主路 429 → 备用一 gemini，备用二没被调
+        STUB_STATE["fail_status"] = 429
+        STUB_STATE["fallback_last"] = None
+        STUB_STATE["fallback2_last"] = None
+        status, data, raw, _ = chat(token=STATE["app_token"])
+        assert status == 200, "主路 429、有备用时期望 200，得到 %s：%s" % (status, raw)
+        assert data.get("provider") == "gemini", "应标明备用一提供方 gemini：%s" % raw
+        assert data["choices"][0]["message"]["content"] == "备用回复：你好", "备用一文本不对：%s" % raw
+        last = STUB_STATE["fallback_last"]
+        assert last is not None, "备用一上游没收到请求"
+        assert last["body"]["model"] == "gemini-4-hydrogen", "备用一模型不对：%s" % last["body"]
+        assert last["auth"] == "Bearer sk-gemini-key", "备用一鉴权头不对"
+        assert STUB_STATE["fallback2_last"] is None, "备用一成功时不应调备用二"
+        # 主路 429 + 备用一 429 → 备用二智谱
+        STUB_STATE["fallback_fail_status"] = 429
+        STUB_STATE["fallback_last"] = None
+        STUB_STATE["fallback2_last"] = None
+        status, data, raw, _ = chat(token=STATE["app_token"])
+        assert status == 200, "两路 429 时期望 200，得到 %s：%s" % (status, raw)
+        assert data.get("provider") == "zhipu", "应标明备用二提供方 zhipu：%s" % raw
+        assert data["choices"][0]["message"]["content"] == "二级备用回复：你好", "备用二文本不对：%s" % raw
+        assert STUB_STATE["fallback_last"] is not None, "备用二接手前应先试过备用一"
+        last2 = STUB_STATE["fallback2_last"]
+        assert last2 is not None, "备用二上游没收到请求"
+        assert last2["body"]["model"] == "glm-5.3-flash", "备用二模型不对：%s" % last2["body"]
+        assert last2["auth"] == "Bearer sk-zhipu-key", "备用二鉴权头不对"
+        # 三路全挂 → 502
+        STUB_STATE["fallback2_fail_status"] = 429
+        status, data, raw, _ = chat(token=STATE["app_token"])
+        assert status == 502, "三路全挂时期望 502，得到 %s：%s" % (status, raw)
+        assert data == {"error": "upstream_failed"}, "错误体不对：%s" % raw
+        # 主路 400 不切备用（两路都没被调）
+        STUB_STATE["fail_status"] = 400
+        STUB_STATE["fallback_fail_status"] = None
+        STUB_STATE["fallback2_fail_status"] = None
+        STUB_STATE["fallback_last"] = None
+        STUB_STATE["fallback2_last"] = None
+        status, data, raw, _ = chat(token=STATE["app_token"])
+        assert status == 502, "主路 400 时期望 502，得到 %s：%s" % (status, raw)
+        assert STUB_STATE["fallback_last"] is None, "400 不应调备用一"
+        assert STUB_STATE["fallback2_last"] is None, "400 不应调备用二"
+        # 主路 401 也不切备用
+        STUB_STATE["fail_status"] = 401
+        STUB_STATE["fallback_last"] = None
+        STUB_STATE["fallback2_last"] = None
+        status, data, raw, _ = chat(token=STATE["app_token"])
+        assert status == 502, "主路 401 时期望 502，得到 %s：%s" % (status, raw)
+        assert STUB_STATE["fallback_last"] is None, "401 不应调备用一"
+        assert STUB_STATE["fallback2_last"] is None, "401 不应调备用二"
+        # 主路正常 → 走主路，两路备用都没被调
+        STUB_STATE["fail_status"] = None
+        STUB_STATE["fallback_last"] = None
+        STUB_STATE["fallback2_last"] = None
+        status, data, raw, _ = chat(token=STATE["app_token"])
+        assert status == 200, "主路正常时期望 200，得到 %s：%s" % (status, raw)
+        assert data.get("provider") == "gpt2api", "主路应标明主提供方：%s" % raw
+        assert data["choices"][0]["message"]["content"] == "桩回复：你好", "主路文本不对：%s" % raw
+        assert STUB_STATE["fallback_last"] is None, "主路正常时不应调备用一"
+        assert STUB_STATE["fallback2_last"] is None, "主路正常时不应调备用二"
+        # 只配二级备用：清掉一级，主路 429 直接切二级智谱
+        status, _, raw, _ = http_req(
+            "POST", "/api/admin/config",
+            body={"fallback_provider": "", "fallback_base_url": "",
+                  "fallback_model": ""},
+            headers=auth_headers())
+        assert status == 200, "清一级备用期望 200，得到 %s：%s" % (status, raw)
+        status, data, raw, _ = http_get("/api/ai/health")
+        assert "fallback_provider" not in data, "清一级后 health 不应再报一级：%s" % raw
+        assert data.get("fallback2_provider") == "zhipu", "health 应仍报二级 zhipu：%s" % raw
+        STUB_STATE["fail_status"] = 429
+        STUB_STATE["fallback_last"] = None
+        STUB_STATE["fallback2_last"] = None
+        status, data, raw, _ = chat(token=STATE["app_token"])
+        assert status == 200, "只配二级、主路 429 时期望 200，得到 %s：%s" % (status, raw)
+        assert data.get("provider") == "zhipu", "应标明备用二提供方 zhipu：%s" % raw
+        assert STUB_STATE["fallback_last"] is None, "一级未配时不应调一级"
+        assert STUB_STATE["fallback2_last"] is not None, "应直接调二级备用"
+    finally:
+        STUB_STATE["fail_status"] = None
+        STUB_STATE["fallback_fail_status"] = None
+        STUB_STATE["fallback2_fail_status"] = None
+        stop_stub(fb2_srv)
+        stop_stub(fb_srv)
+        status, _, raw, _ = http_req(
+            "POST", "/api/admin/config",
+            body={"provider": "zhipu",
+                  "base_url": "http://127.0.0.1:%d" % STUB_PORT,
+                  "model": "test-model",
+                  "allowed_models": ["test-model", "other-model"],
+                  "api_key": API_KEY,
+                  "fallback_provider": "", "fallback_base_url": "",
+                  "fallback_model": "",
+                  "fallback2_provider": "", "fallback2_base_url": "",
+                  "fallback2_model": ""},
+            headers=auth_headers())
+        assert status == 200, "恢复配置期望 200，得到 %s：%s" % (status, raw)
+        status, data, raw, _ = http_get("/api/ai/health")
+        assert data.get("provider") == "zhipu", "恢复后主提供方应为 zhipu：%s" % raw
+        assert "fallback_provider" not in data, "恢复后 health 不应再报一级：%s" % raw
+        assert "fallback2_provider" not in data, "恢复后 health 不应再报二级：%s" % raw
+
+
 def test_ai_disabled_503():
     status, _, raw, _ = http_req(
         "POST", "/api/admin/config", body={"ai_enabled": False},
@@ -1615,6 +1820,7 @@ TESTS = [
     ("上游挂了 → 502", test_upstream_down_502),
     ("主路报错自动切备用", test_fallback_switch),
     ("主路 gpt2api（/v1 + auto）+ 备用 gemini", test_gpt2api_primary_gemini_fallback),
+    ("备用链：gpt2api → gemini → 智谱", test_fallback_chain_gpt2api_gemini_zhipu),
     ("ai_enabled=false 时 chat 503", test_ai_disabled_503),
     ("daily_limit=2 时第 3 次 429", test_daily_limit_429),
     ("无 Key 拉模型 400", test_models_no_key),
@@ -1644,6 +1850,9 @@ TESTS = [
 
 def ensure_port_free(port):
     s = socket.socket()
+    # 与 HTTPServer 一样开 SO_REUSEADDR：上一轮留下的 TIME-WAIT 连接
+    # 不应算占用，只有真有监听者才报占用（否则连跑两遍必误报）。
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         s.bind(("127.0.0.1", port))
     except OSError:
@@ -1667,7 +1876,8 @@ def check(name, fn):
 
 def main():
     if not ensure_port_free(STUB_PORT) or not ensure_port_free(RELAY_PORT) \
-            or not ensure_port_free(FALLBACK_PORT):
+            or not ensure_port_free(FALLBACK_PORT) \
+            or not ensure_port_free(FALLBACK2_PORT):
         return 2
     tmpdir = tempfile.mkdtemp(prefix="relay-test-")
     HOLD["tmpdirs"].append(tmpdir)
