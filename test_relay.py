@@ -52,6 +52,8 @@
       已用卡默认拦截（confirm_used 才删）、删除接口也要登录；
       管理页含搜索筛选、折叠列表、回顶到底、批量操作栏与二次确认
   32. 管理页与登录页内嵌 JS 能过 node --check（防 '\n' 被 Python 吃掉）
+  33. 生产切换形态：主路 gpt2api（base_url 带 /v1、model auto）+ 备用 gemini；
+      主路走 /v1/chat/completions、model 照传 auto，主路 429 切备用 gemini
 
 全部通过退出 0，否则退出 1，并打印通过数。
 """
@@ -1246,6 +1248,74 @@ def test_fallback_switch():
         assert "fallback_provider" not in data, "清掉备用后 health 不应再报：%s" % raw
 
 
+def test_gpt2api_primary_gemini_fallback():
+    """生产切换形态：主路 gpt2api（base_url 带 /v1、model auto）+ 备用 gemini。
+
+    主路走 /v1/chat/completions、model 照传 auto；主路 429 时切备用 gemini，
+    备用拿自己的模型。跑完恢复 zhipu 主路、无备用状态。"""
+    status, _, raw, _ = http_req(
+        "POST", "/api/admin/config",
+        body={"provider": "gpt2api",
+              "base_url": "http://127.0.0.1:%d/v1" % STUB_PORT,
+              "model": "auto",
+              "allowed_models": ["auto"],
+              "api_key": "sk-gpt2api-key",
+              "fallback_provider": "gemini",
+              "fallback_base_url": "http://127.0.0.1:%d" % FALLBACK_PORT,
+              "fallback_model": "gemini-4-hydrogen",
+              "fallback_api_key": "sk-gemini-key"},
+        headers=auth_headers())
+    assert status == 200, "切 gpt2api 配置期望 200，得到 %s：%s" % (status, raw)
+    assert "sk-gpt2api-key" not in raw and "sk-gemini-key" not in raw, "切配置泄露了 Key"
+    try:
+        status, data, raw, _ = http_get("/api/ai/health")
+        assert data.get("provider") == "gpt2api", "health 主提供方应为 gpt2api：%s" % raw
+        assert data.get("model") == "auto", "health 主模型应为 auto：%s" % raw
+        assert data.get("fallback_provider") == "gemini", "health 备用应为 gemini：%s" % raw
+        assert data.get("fallback_model") == "gemini-4-hydrogen", "health 备用模型不对：%s" % raw
+        # 主路正常：走 gpt2api 桩，路径 /v1/chat/completions，model 照传 auto
+        STUB_STATE["last"] = None
+        STUB_STATE["fail_status"] = None
+        status, data, raw, _ = chat(token=STATE["app_token"])
+        assert status == 200, "gpt2api 主路期望 200，得到 %s：%s" % (status, raw)
+        assert data.get("provider") == "gpt2api", "应标明主提供方 gpt2api：%s" % raw
+        last = STUB_STATE["last"]
+        assert last is not None, "gpt2api 桩没收到请求"
+        assert last["path"] == "/v1/chat/completions", "上游路径应带 /v1 前缀：%s" % last["path"]
+        assert last["body"]["model"] == "auto", "模型应照传 auto：%s" % last["body"]
+        assert last["auth"] == "Bearer sk-gpt2api-key", "主路鉴权头不对"
+        # 主路 429 → 切备用 gemini，备用拿自己的模型
+        fb_srv = start_fallback_stub()
+        try:
+            STUB_STATE["fail_status"] = 429
+            STUB_STATE["fallback_last"] = None
+            status, data, raw, _ = chat(token=STATE["app_token"])
+            assert status == 200, "主路 429、有备用时期望 200，得到 %s：%s" % (status, raw)
+            assert data.get("provider") == "gemini", "应标明备用提供方 gemini：%s" % raw
+            last = STUB_STATE["fallback_last"]
+            assert last is not None, "备用上游没收到请求"
+            assert last["body"]["model"] == "gemini-4-hydrogen", "备用模型不对：%s" % last["body"]
+            assert last["auth"] == "Bearer sk-gemini-key", "备用鉴权头不对"
+        finally:
+            stop_stub(fb_srv)
+    finally:
+        STUB_STATE["fail_status"] = None
+        status, _, raw, _ = http_req(
+            "POST", "/api/admin/config",
+            body={"provider": "zhipu",
+                  "base_url": "http://127.0.0.1:%d" % STUB_PORT,
+                  "model": "test-model",
+                  "allowed_models": ["test-model", "other-model"],
+                  "api_key": API_KEY,
+                  "fallback_provider": "", "fallback_base_url": "",
+                  "fallback_model": ""},
+            headers=auth_headers())
+        assert status == 200, "恢复配置期望 200，得到 %s：%s" % (status, raw)
+        status, data, raw, _ = http_get("/api/ai/health")
+        assert data.get("provider") == "zhipu", "恢复后主提供方应为 zhipu：%s" % raw
+        assert "fallback_provider" not in data, "恢复后 health 不应再报备用：%s" % raw
+
+
 def test_ai_disabled_503():
     status, _, raw, _ = http_req(
         "POST", "/api/admin/config", body={"ai_enabled": False},
@@ -1544,6 +1614,7 @@ TESTS = [
     ("上游 401 时拉模型 401", test_models_upstream_401),
     ("上游挂了 → 502", test_upstream_down_502),
     ("主路报错自动切备用", test_fallback_switch),
+    ("主路 gpt2api（/v1 + auto）+ 备用 gemini", test_gpt2api_primary_gemini_fallback),
     ("ai_enabled=false 时 chat 503", test_ai_disabled_503),
     ("daily_limit=2 时第 3 次 429", test_daily_limit_429),
     ("无 Key 拉模型 400", test_models_no_key),
